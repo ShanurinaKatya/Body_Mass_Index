@@ -66,45 +66,41 @@ func New(settings *RepositorySettings) (*Repository, error) {
 	}, nil
 }
 
-func (r *Repository) GetPublished() ([]ds.PatientsCategorie, error) {
+// GetPublishedPage возвращает страницу опубликованных услуг и общее
+// количество записей под фильтром. age == nil — без фильтра по возрасту.
+func (r *Repository) GetPublishedPage(age *int, limit, offset int) ([]ds.PatientsCategorie, int64, error) {
 	var calcs []ds.PatientsCategorie
-	err := r.db.Preload("User").Where("status = ?", PublishedStatus).Order("id").Find(&calcs).Error
-	return calcs, err
-}
+	var total int64
 
-func (r *Repository) GetPublishedFiltered(age int) ([]ds.PatientsCategorie, error) {
-	var calcs []ds.PatientsCategorie
-	err := r.db.Preload("User").
-		Where("status = ? AND age = ?", PublishedStatus, age).
-		Order("id").Find(&calcs).Error
-	return calcs, err
-}
-
-func (r *Repository) GetNext(id uint) (ds.PatientsCategorie, error) {
-	published, err := r.GetPublished()
-	if err != nil {
-		return ds.PatientsCategorie{}, err
-	}
-	if len(published) == 0 {
-		return ds.PatientsCategorie{}, fmt.Errorf("published categories not found")
-	}
-	for i, c := range published {
-		if c.ID == id {
-			return published[(i+1)%len(published)], nil
+	base := func() *gorm.DB {
+		q := r.db.Model(&ds.PatientsCategorie{}).Where("status = ?", PublishedStatus)
+		if age != nil {
+			q = q.Where("age = ?", *age)
 		}
+		return q
 	}
-	return ds.PatientsCategorie{}, fmt.Errorf("category %d not found", id)
+
+	if err := base().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	err := base().Preload("User").Order("id").Offset(offset).Limit(limit).Find(&calcs).Error
+	return calcs, total, err
+}
+
+// GetRandomPublishedIDs возвращает случайный набор id опубликованных услуг.
+func (r *Repository) GetRandomPublishedIDs(limit int) ([]uint, error) {
+	var ids []uint
+	err := r.db.Raw(
+		"SELECT id FROM patients_categories WHERE status = ? ORDER BY random() LIMIT ?",
+		PublishedStatus, limit,
+	).Scan(&ids).Error
+	return ids, err
 }
 
 func (r *Repository) GetPublishedByID(id uint) (ds.PatientsCategorie, error) {
 	var calc ds.PatientsCategorie
 	err := r.db.Preload("User").Where("id = ? AND status = ?", id, PublishedStatus).First(&calc).Error
-	return calc, err
-}
-
-func (r *Repository) GetFirstPublished() (ds.PatientsCategorie, error) {
-	var calc ds.PatientsCategorie
-	err := r.db.Preload("User").Where("status = ?", PublishedStatus).Order("id").First(&calc).Error
 	return calc, err
 }
 

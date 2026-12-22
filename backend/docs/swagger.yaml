@@ -20,6 +20,10 @@ definitions:
         type: integer
       name:
         type: string
+      position:
+        type: integer
+      total:
+        type: integer
       updated_at:
         type: string
       video_url:
@@ -114,6 +118,19 @@ definitions:
       token_type:
         type: string
     type: object
+  handler.PaginatedPatientsCategories:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/ds.PatientsCategoriesTileSerializer'
+        type: array
+      limit:
+        type: integer
+      page:
+        type: integer
+      total:
+        type: integer
+    type: object
   handler.PublishRequest:
     properties:
       age:
@@ -139,12 +156,22 @@ info:
 paths:
   /patients_categories:
     get:
-      description: Список опубликованных услуг с признаком is_creator; фильтр по возрасту
-        ?age=N
+      description: Страница опубликованных услуг с признаком is_creator; фильтр по
+        возрасту ?age=N, пагинация ?page=N&limit=M
       parameters:
       - description: возраст для фильтрации
         in: query
         name: age
+        type: integer
+      - default: 1
+        description: номер страницы (с 1)
+        in: query
+        name: page
+        type: integer
+      - default: 10
+        description: размер страницы (1..100)
+        in: query
+        name: limit
         type: integer
       produces:
       - application/json
@@ -152,18 +179,16 @@ paths:
         "200":
           description: OK
           schema:
-            items:
-              $ref: '#/definitions/ds.PatientsCategoriesTileSerializer'
-            type: array
+            $ref: '#/definitions/handler.PaginatedPatientsCategories'
         "400":
-          description: некорректный age
+          description: некорректный age, page или limit
           schema:
             type: string
         "500":
           description: внутренняя ошибка
           schema:
             type: string
-      summary: Плитка опубликованных услуг
+      summary: Плитка опубликованных услуг (пагинация)
       tags:
       - patients_categories
     post:
@@ -368,9 +393,16 @@ paths:
       - patients_categories
   /patients_categories/feed:
     get:
-      description: Первая услуга или следующая после id при ?id=X&next=true; признак
-        is_liked
+      description: |-
+        Случайный набор из 100 неповторяющихся карточек в Redis с порядковыми номерами.
+        Без параметров — первая карточка сессии, ?next=true — следующая; после 100-й формируется новый набор.
+        ?id=X — конкретная карточка (например, переход из плитки).
+        Авторизованный пользователь определяется по JWT, гость — по заголовку X-Session-Id.
       parameters:
+      - description: идентификатор сессии гостя (UUID из localStorage)
+        in: header
+        name: X-Session-Id
+        type: string
       - description: id услуги
         in: query
         name: id
@@ -387,14 +419,18 @@ paths:
           schema:
             $ref: '#/definitions/ds.PatientsCategoriesFeedSerializer'
         "400":
-          description: некорректный id
+          description: некорректный id или нет X-Session-Id у гостя
+          schema:
+            type: string
+        "404":
+          description: услуга не найдена
           schema:
             type: string
         "500":
           description: внутренняя ошибка
           schema:
             type: string
-      summary: Лента опубликованных услуг
+      summary: Лента опубликованных услуг (Redis-сессия)
       tags:
       - patients_categories
   /users/auth:

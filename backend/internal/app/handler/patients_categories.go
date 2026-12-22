@@ -57,32 +57,59 @@ func (h *Handler) RegisterAPI(router *gin.Engine) {
 	auth.POST("/users/logout", h.APILogout)
 }
 
+type PaginatedPatientsCategories struct {
+	Total int64                                 `json:"total"`
+	Page  int                                   `json:"page"`
+	Limit int                                   `json:"limit"`
+	Data  []ds.PatientsCategoriesTileSerializer `json:"data"`
+}
+
+const (
+	defaultPage  = 1
+	defaultLimit = 10
+	maxLimit     = 100
+)
+
 // APIGetPatientsCategories godoc
-// @Summary      Плитка опубликованных услуг
-// @Description  Список опубликованных услуг с признаком is_creator; фильтр по возрасту ?age=N
+// @Summary      Плитка опубликованных услуг (пагинация)
+// @Description  Страница опубликованных услуг с признаком is_creator; фильтр по возрасту ?age=N, пагинация ?page=N&limit=M
 // @Tags         patients_categories
 // @Produce      json
-// @Param        age query int false "возраст для фильтрации"
-// @Success      200 {array} ds.PatientsCategoriesTileSerializer
-// @Failure      400 {string} string "некорректный age"
+// @Param        age   query int false "возраст для фильтрации"
+// @Param        page  query int false "номер страницы (с 1)"             default(1)
+// @Param        limit query int false "размер страницы (1..100)"         default(10)
+// @Success      200 {object} PaginatedPatientsCategories
+// @Failure      400 {string} string "некорректный age, page или limit"
 // @Failure      500 {string} string "внутренняя ошибка"
 // @Router       /patients_categories [get]
 func (h *Handler) APIGetPatientsCategories(ctx *gin.Context) {
 	ageStr := ctx.Query("age")
-
-	var services []ds.PatientsCategorie
-	var err error
-
+	var age *int
 	if ageStr != "" {
-		age, convErr := strconv.Atoi(ageStr)
-		if convErr != nil || age < 0 {
+		value, convErr := strconv.Atoi(ageStr)
+		if convErr != nil || value < 0 {
 			ctx.Status(http.StatusBadRequest)
 			return
 		}
-		services, err = h.Repository.GetPublishedFiltered(age)
-	} else {
-		services, err = h.Repository.GetPublished()
+		age = &value
 	}
+
+	page, err := strconv.Atoi(ctx.DefaultQuery("page", "1"))
+	if err != nil || page < defaultPage {
+		ctx.Status(http.StatusBadRequest)
+		return
+	}
+
+	limit, err := strconv.Atoi(ctx.DefaultQuery("limit", strconv.Itoa(defaultLimit)))
+	if err != nil || limit < 1 {
+		ctx.Status(http.StatusBadRequest)
+		return
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+
+	services, total, err := h.Repository.GetPublishedPage(age, limit, (page-1)*limit)
 	if err != nil {
 		ctx.Status(http.StatusInternalServerError)
 		return
@@ -93,7 +120,12 @@ func (h *Handler) APIGetPatientsCategories(ctx *gin.Context) {
 		likes = map[int]int{}
 	}
 
-	ctx.JSON(http.StatusOK, ds.SerializePatientsCategoriesTiles(services, likes, getUserID(ctx)))
+	ctx.JSON(http.StatusOK, PaginatedPatientsCategories{
+		Total: total,
+		Page:  page,
+		Limit: limit,
+		Data:  ds.SerializePatientsCategoriesTiles(services, likes, getUserID(ctx)),
+	})
 }
 
 // APICreatePatientsCategorie godoc
@@ -222,46 +254,130 @@ func (h *Handler) APIGetDraft(ctx *gin.Context) {
 }
 
 // APIFeed godoc
-// @Summary      Лента опубликованных услуг
-// @Description  Первая услуга или следующая после id при ?id=X&next=true; признак is_liked
+// @Summary      Лента опубликованных услуг (Redis-сессия)
+// @Description  Случайный набор из 100 неповторяющихся карточек в Redis с порядковыми номерами.
+// @Description  Без параметров — первая карточка сессии, ?next=true — следующая; после 100-й формируется новый набор.
+// @Description  ?id=X — конкретная карточка (например, переход из плитки).
+// @Description  Авторизованный пользователь определяется по JWT, гость — по заголовку X-Session-Id.
 // @Tags         patients_categories
 // @Produce      json
+// @Param        X-Session-Id header string false "идентификатор сессии гостя (UUID из localStorage)"
 // @Param        id   query int  false "id услуги"
 // @Param        next query bool false "получить следующую услугу"
 // @Success      200 {object} ds.PatientsCategoriesFeedSerializer
-// @Failure      400 {string} string "некорректный id"
+// @Failure      400 {string} string "некорректный id или нет X-Session-Id у гостя"
+// @Failure      404 {string} string "услуга не найдена"
 // @Failure      500 {string} string "внутренняя ошибка"
 // @Router       /patients_categories/feed [get]
 func (h *Handler) APIFeed(ctx *gin.Context) {
-	var calc ds.PatientsCategorie
-	var err error
+	owner, ok := feedOwner(ctx)
+	if !ok {
+		ctx.Status(http.StatusBadRequest)
+		return
+	}
 
 	idStr := ctx.Query("id")
 	next := ctx.Query("next") == "true"
 
-	switch {
-	case next && idStr != "":
+	// Переход на конкретную карточку (например, из плитки) — без движения по сессии.
+	if idStr != "" && !next {
 		id, convErr := strconv.ParseUint(idStr, 10, 64)
 		if convErr != nil {
 			ctx.Status(http.StatusBadRequest)
 			return
 		}
-		calc, err = h.Repository.GetNext(uint(id))
-	case idStr != "":
-		id, convErr := strconv.ParseUint(idStr, 10, 64)
-		if convErr != nil {
-			ctx.Status(http.StatusBadRequest)
+		calc, err := h.Repository.GetPublishedByID(uint(id))
+		if err != nil {
+			ctx.Status(http.StatusNotFound)
 			return
 		}
-		calc, err = h.Repository.GetPublishedByID(uint(id))
-	default:
-		calc, err = h.Repository.GetFirstPublished()
+		position := 0
+		if idx, err := h.Redis.FeedIndexOf(ctx.Request.Context(), owner, uint(id)); err == nil && idx >= 0 {
+			position = int(idx) + 1
+		}
+		h.writeFeed(ctx, calc, position, redis2.FeedSize)
+		return
 	}
+
+	length, err := h.Redis.FeedLen(ctx.Request.Context(), owner)
 	if err != nil {
 		ctx.Status(http.StatusInternalServerError)
 		return
 	}
 
+	position, err := h.Redis.FeedPosition(ctx.Request.Context(), owner)
+	if err != nil {
+		ctx.Status(http.StatusInternalServerError)
+		return
+	}
+
+	if next {
+		position++
+	}
+
+	// Набора ещё нет или просмотрены все 100 — формируем новый набор.
+	if length == 0 || position >= redis2.FeedSize {
+		if err := h.rebuildFeed(ctx, owner); err != nil {
+			ctx.Status(http.StatusInternalServerError)
+			return
+		}
+		position = 0
+	}
+
+	// Карточка могла быть удалена — идём к следующей, пока не найдём опубликованную.
+	for attempts := 0; attempts < redis2.FeedSize; attempts++ {
+		if position >= redis2.FeedSize {
+			if err := h.rebuildFeed(ctx, owner); err != nil {
+				ctx.Status(http.StatusInternalServerError)
+				return
+			}
+			position = 0
+		}
+
+		id, err := h.Redis.FeedIDAt(ctx.Request.Context(), owner, position)
+		if err != nil {
+			ctx.Status(http.StatusInternalServerError)
+			return
+		}
+
+		calc, err := h.Repository.GetPublishedByID(id)
+		if err == nil {
+			if err := h.Redis.SetFeedPosition(ctx.Request.Context(), owner, position); err != nil {
+				ctx.Status(http.StatusInternalServerError)
+				return
+			}
+			h.writeFeed(ctx, calc, int(position)+1, redis2.FeedSize)
+			return
+		}
+		position++
+	}
+
+	ctx.Status(http.StatusInternalServerError)
+}
+
+// feedOwner возвращает владельца ленты: user.<id> из JWT или
+// guest.<X-Session-Id> для гостя. Без заголовка у гостя — false.
+func feedOwner(ctx *gin.Context) (string, bool) {
+	if userID := getUserID(ctx); userID != 0 {
+		return fmt.Sprintf("user.%d", userID), true
+	}
+	sessionID := strings.TrimSpace(ctx.GetHeader(sessionHeader))
+	if sessionID == "" {
+		return "", false
+	}
+	return "guest." + sessionID, true
+}
+
+// rebuildFeed формирует новый случайный набор из 100 карточек в Redis.
+func (h *Handler) rebuildFeed(ctx *gin.Context, owner string) error {
+	ids, err := h.Repository.GetRandomPublishedIDs(redis2.FeedSize)
+	if err != nil {
+		return err
+	}
+	return h.Redis.ReplaceFeed(ctx.Request.Context(), owner, ids)
+}
+
+func (h *Handler) writeFeed(ctx *gin.Context, calc ds.PatientsCategorie, position, total int) {
 	likes, err := h.Repository.GetLikesCount(calc.ID)
 	if err != nil {
 		likes = 0
@@ -273,7 +389,7 @@ func (h *Handler) APIFeed(ctx *gin.Context) {
 		isLiked = 1
 	}
 
-	ctx.JSON(http.StatusOK, ds.SerializePatientsCategorieFeed(calc, likes, isLiked))
+	ctx.JSON(http.StatusOK, ds.SerializePatientsCategorieFeed(calc, likes, isLiked, position, total))
 }
 
 type PublishRequest struct {
@@ -516,6 +632,7 @@ func validateVideoUpload(header *multipart.FileHeader) (int, error) {
 
 const jwtPrefix = "Bearer "
 const userIDKey = "userID"
+const sessionHeader = "X-Session-Id"
 
 type RegisterRequest struct {
 	Username string `json:"username"`

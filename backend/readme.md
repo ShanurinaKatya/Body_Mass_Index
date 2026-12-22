@@ -39,15 +39,15 @@ docker exec body_mass_index_redis redis-cli -a password TTL  "patients_categorie
 Ответ — JSON самого ресурса, без обёртки: код состояния передаётся HTTP-статусом,
 тело при ошибке пустое.
 
-1. `GET /api/patients_categories` — плитка: список опубликованных услуг с признаком `is_creator`, фильтрация по возрасту `?age=N`.
-   Открыт без авторизации. Успех: `200` + массив услуг. Ошибки: `400` — некорректный `age`.
+1. `GET /api/patients_categories` — плитка: страница опубликованных услуг с признаком `is_creator`, фильтрация по возрасту `?age=N`, пагинация `?page=N&limit=M` (page с 1, limit 1..100, по умолчанию 1 и 10).
+   Открыт без авторизации. Успех: `200` + `{"total": N, "page": N, "limit": N, "data": [...]}`. Ошибки: `400` — некорректный `age`, `page` или `limit`.
 2. `POST /api/patients_categories` — создать черновик услуги с файлами изображения и видео; создатель берётся из JWT.
    Требует авторизацию. Тело запроса: `multipart/form-data` с полями `name`, `image`, `video`.
    Успех: `201` + услуга. Ошибки: `400`, `401`, `409` (у пользователя уже есть черновик).
 3. `GET /api/patients_categories/draft` — черновик текущего пользователя, id не указывается (не более 1 записи).
    Требует авторизацию. Успех: `200` + услуга. Ошибки: `401`.
-4. `GET /api/patients_categories/feed` — лента опубликованных услуг с признаком `is_liked`: без параметров первая, `?id=X&next=true` — следующая после `X`.
-   Открыт без авторизации. Успех: `200` + услуга. Ошибки: `400` — некорректный `id`.
+4. `GET /api/patients_categories/feed` — лента опубликованных услуг с признаком `is_liked` (см. «Лента в Redis»): без параметров первая карточка сессии, `?next=true` — следующая, `?id=X` — конкретная услуга.
+   Открыт без авторизации; гость передаёт заголовок `X-Session-Id`. Успех: `200` + услуга с `position` и `total`. Ошибки: `400` — нет `X-Session-Id` у гостя или некорректный `id`, `404` — услуга не найдена.
 5. `PUT /api/patients_categories/:id/publish` — публикация черновика, статус `draft` → `published`; только создатель услуги.
    Требует авторизацию. Тело запроса: JSON с полями `description`, `age`, `weight`.
    Успех: `200` + услуга. Ошибки: `400`, `401`, `403` (услуга другого пользователя), `404` — услуги нет.
@@ -87,6 +87,7 @@ created_at · updated_at
 
 - `is_creator` — только в плитке (`GET /api/patients_categories`): `1`, если услуга создана текущим пользователем, иначе `0`.
 - `is_liked` — только в ленте (`GET /api/patients_categories/feed`): `1`, если текущий пользователь лайкнул эту услугу, иначе `0` (вычисляется по таблице `likes`).
+- `position`, `total` — только в ленте: порядковый номер карточки в наборе сессии (1..100) и размер набора (100); при просмотре конкретной карточки по `?id=X` вне текущего набора `position` = 0.
 
 Создание услуги двухступенчатое: `POST` создаёт черновик (`name`, `image_url`, `video_url`,
 остальные поля пустые), `PUT .../publish` заполняет `description`, `age`, `weight`
@@ -133,3 +134,62 @@ created_at · updated_at
 Миграция `cmd/migrate` перевела пароли, созданные в лабораторной №3, из открытого текста
 в хэши (идемпотентно: значение из 40 hex-символов уже считается хэшем). Значение `user_id`
 в услугах подставляется из JWT на бэкенде и с клиента не передаётся.
+
+# Доп: пагинация, индексы, лента в Redis
+
+## Генерация 100 000 услуг
+
+```bash
+go run ./cmd/seed
+go run ./cmd/seed -count=50000 -user=admin -password=123456
+```
+
+`cmd/seed` создаёт (если нет) пользователя-создателя и вставляет пачками по 1000
+опубликованных услуг со случайными `name`/`description` (faker), `age` 0–99,
+`weight` 30–150 и `created_at`. Проверка:
+
+```bash
+docker exec body_mass_index_db psql -U postgres -d body_mass_index -c \
+  "SELECT count(*) FROM patients_categories WHERE status='published';"
+```
+
+## Индекс для фильтра по возрасту
+
+```bash
+docker exec -it body_mass_index_db psql -U postgres -d body_mass_index
+```
+
+```sql
+ANALYZE patients_categories;
+-- 1. Без индекса: Seq Scan
+EXPLAIN ANALYZE SELECT * FROM patients_categories WHERE status='published' AND age=50;
+
+-- 2. Создаём составной индекс под фильтр плитки (status + age) и обновляем статистику
+CREATE INDEX idx_patients_categories_status_age ON patients_categories(status, age);
+ANALYZE patients_categories;
+-- 3. С индексом: Index Scan (в разы быстрее)
+EXPLAIN ANALYZE SELECT * FROM patients_categories WHERE status='published' AND age=50;
+
+-- 4. Удаляем индекс
+DROP INDEX idx_patients_categories_status_age;
+ANALYZE patients_categories;
+-- 5. Снова Seq Scan (медленно)
+EXPLAIN ANALYZE SELECT * FROM patients_categories WHERE status='published' AND age=50;
+```
+
+## Лента в Redis
+
+Лента — случайный набор из 100 неповторяющихся карточек с порядковыми номерами,
+хранится в Redis и формируется при загрузке приложения (первый запрос ленты).
+После просмотра 100-й карточки (`?next=true`) формируется новый набор.
+
+- Владелец ленты: `user.<id>` для авторизованного (id из JWT), `guest.<X-Session-Id>` для гостя.
+- `X-Session-Id` — UUID сессии из `localStorage` фронтенда, уходит в заголовке; без него гость получает `400`.
+- Ключи Redis: `patients_categories.feed.<owner>.ids` (LIST из 100 id) и `patients_categories.feed.<owner>.pos` (текущая позиция), TTL 24 часа.
+
+```bash
+docker exec body_mass_index_redis redis-cli -a password KEYS 'patients_categories.feed.*'
+docker exec body_mass_index_redis redis-cli -a password LLEN "patients_categories.feed.guest.<X-Session-Id>.ids"
+docker exec body_mass_index_redis redis-cli -a password LRANGE "patients_categories.feed.guest.<X-Session-Id>.ids" 0 -1
+docker exec body_mass_index_redis redis-cli -a password GET "patients_categories.feed.guest.<X-Session-Id>.pos"
+```

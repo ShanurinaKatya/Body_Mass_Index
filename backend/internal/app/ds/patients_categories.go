@@ -108,16 +108,21 @@ func SerializePatientsCategoriesTiles(items []PatientsCategorie, likes map[int]i
 }
 
 // PatientsCategoriesFeedSerializer — модель ленты: базовая модель услуги
-// плюс признак «текущий пользователь лайкнул эту карточку».
+// плюс признак «текущий пользователь лайкнул эту карточку»,
+// порядковый номер карточки в ленте сессии и размер ленты.
 type PatientsCategoriesFeedSerializer struct {
 	PatientsCategoriesSerializer
-	IsLiked int `json:"is_liked"`
+	IsLiked  int `json:"is_liked"`
+	Position int `json:"position"`
+	Total    int `json:"total"`
 }
 
-func SerializePatientsCategorieFeed(pc PatientsCategorie, likes, isLiked int) PatientsCategoriesFeedSerializer {
+func SerializePatientsCategorieFeed(pc PatientsCategorie, likes, isLiked, position, total int) PatientsCategoriesFeedSerializer {
 	return PatientsCategoriesFeedSerializer{
 		PatientsCategoriesSerializer: SerializePatientsCategorie(pc, likes),
 		IsLiked:                      isLiked,
+		Position:                     position,
+		Total:                        total,
 	}
 }
 

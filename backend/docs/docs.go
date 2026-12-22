@@ -17,19 +17,33 @@ const docTemplate = `{
     "paths": {
         "/patients_categories": {
             "get": {
-                "description": "Список опубликованных услуг с признаком is_creator; фильтр по возрасту ?age=N",
+                "description": "Страница опубликованных услуг с признаком is_creator; фильтр по возрасту ?age=N, пагинация ?page=N\u0026limit=M",
                 "produces": [
                     "application/json"
                 ],
                 "tags": [
                     "patients_categories"
                 ],
-                "summary": "Плитка опубликованных услуг",
+                "summary": "Плитка опубликованных услуг (пагинация)",
                 "parameters": [
                     {
                         "type": "integer",
                         "description": "возраст для фильтрации",
                         "name": "age",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "default": 1,
+                        "description": "номер страницы (с 1)",
+                        "name": "page",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "default": 10,
+                        "description": "размер страницы (1..100)",
+                        "name": "limit",
                         "in": "query"
                     }
                 ],
@@ -37,14 +51,11 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "type": "array",
-                            "items": {
-                                "$ref": "#/definitions/ds.PatientsCategoriesTileSerializer"
-                            }
+                            "$ref": "#/definitions/handler.PaginatedPatientsCategories"
                         }
                     },
                     "400": {
-                        "description": "некорректный age",
+                        "description": "некорректный age, page или limit",
                         "schema": {
                             "type": "string"
                         }
@@ -168,15 +179,21 @@ const docTemplate = `{
         },
         "/patients_categories/feed": {
             "get": {
-                "description": "Первая услуга или следующая после id при ?id=X\u0026next=true; признак is_liked",
+                "description": "Случайный набор из 100 неповторяющихся карточек в Redis с порядковыми номерами.\nБез параметров — первая карточка сессии, ?next=true — следующая; после 100-й формируется новый набор.\n?id=X — конкретная карточка (например, переход из плитки).\nАвторизованный пользователь определяется по JWT, гость — по заголовку X-Session-Id.",
                 "produces": [
                     "application/json"
                 ],
                 "tags": [
                     "patients_categories"
                 ],
-                "summary": "Лента опубликованных услуг",
+                "summary": "Лента опубликованных услуг (Redis-сессия)",
                 "parameters": [
+                    {
+                        "type": "string",
+                        "description": "идентификатор сессии гостя (UUID из localStorage)",
+                        "name": "X-Session-Id",
+                        "in": "header"
+                    },
                     {
                         "type": "integer",
                         "description": "id услуги",
@@ -198,7 +215,13 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "некорректный id",
+                        "description": "некорректный id или нет X-Session-Id у гостя",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "услуга не найдена",
                         "schema": {
                             "type": "string"
                         }
@@ -583,6 +606,12 @@ const docTemplate = `{
                 "name": {
                     "type": "string"
                 },
+                "position": {
+                    "type": "integer"
+                },
+                "total": {
+                    "type": "integer"
+                },
                 "updated_at": {
                     "type": "string"
                 },
@@ -725,6 +754,26 @@ const docTemplate = `{
                 },
                 "token_type": {
                     "type": "string"
+                }
+            }
+        },
+        "handler.PaginatedPatientsCategories": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ds.PatientsCategoriesTileSerializer"
+                    }
+                },
+                "limit": {
+                    "type": "integer"
+                },
+                "page": {
+                    "type": "integer"
+                },
+                "total": {
+                    "type": "integer"
                 }
             }
         },
